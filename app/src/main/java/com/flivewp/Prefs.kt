@@ -1,8 +1,11 @@
 package com.flivewp
 
 import android.content.Context
+import android.graphics.Color
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
+
+val PAL = intArrayOf(Color.WHITE, Color.BLACK, 0xFF6C5CE7.toInt(), 0xFF00CEC9.toInt(), 0xFFFD79A8.toInt(), 0xFFFFD166.toInt(), 0xFFFF6B6B.toInt(), 0xFF636E72.toInt())
 
 object Prefs {
     fun sp(c: Context) = c.getSharedPreferences("flivewp", Context.MODE_PRIVATE)
@@ -16,7 +19,6 @@ object Prefs {
     fun list(c: Context, k: String) = str(c, k).split("\n").filter { it.isNotBlank() }
     fun add(c: Context, k: String, u: Uri) = put(c, k, (list(c, k) + u.toString()).distinct().joinToString("\n"))
 
-    /** All media: picked files + every image/video inside picked folders. */
     fun media(c: Context): List<Uri> {
         val out = ArrayList<Uri>()
         list(c, "files").forEach { out += Uri.parse(it) }
