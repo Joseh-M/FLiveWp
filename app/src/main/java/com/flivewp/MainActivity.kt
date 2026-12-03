@@ -92,7 +92,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refresh() {
-        kfInfo.text = "${Prefs.list(this, "kf").size} keyframes (need 2+ to animate)" count.text = "${Prefs.list(this, "files").size} files, ${Prefs.list(this, "folders").size} folders selected" }
+        kfInfo.text = "${Prefs.list(this, "kf").size} keyframes (need 2+ to animate)"; count.text = "${Prefs.list(this, "files").size} files, ${Prefs.list(this, "folders").size} folders selected" }
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
     private fun LinearLayout.label(t: String) = addView(TextView(context).apply { text = t; setPadding(0, 28, 0, 4) })
