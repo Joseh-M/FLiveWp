@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import android.graphics.*
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Handler
@@ -31,16 +32,24 @@ class Renderer(private val c: Context) {
         val TRANS = listOf("None", "Fade", "Slide ←", "Slide →", "Slide ↑", "Slide ↓", "Zoom in", "Zoom out", "Rotate", "Flip", "Wipe", "Circle", "Blinds")
     }
     var items = emptyList<Uri>(); private set
-    var curVideo: Uri? = null; private set
     var skip = 0
     var scrub = -1f
     var showSel = false
+    private var cmArr = FloatArray(20)
+    val pose: FloatArray get() = kv
+    val cm: FloatArray get() = cmArr
+    private val nocb = object : Drawable.Callback {
+        override fun invalidateDrawable(who: Drawable) {}
+        override fun scheduleDrawable(who: Drawable, what: Runnable, at: Long) {}
+        override fun unscheduleDrawable(who: Drawable, what: Runnable) {}
+    }
     private val hd = Handler(Looper.getMainLooper())
     private val io = Executors.newFixedThreadPool(2)
-    private val cache = HashMap<Uri, Frm>()
+    private val cache = LinkedHashMap<Uri, Frm>(16, .75f, true)
     private val loading = HashSet<Uri>()
     private val bad = HashSet<Uri>()
     private val vid = HashMap<Uri, Boolean>()
+    private val videos = HashMap<Uri, VideoSrc>()
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val bp = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val hp = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; color = 0xFF9A9EB3.toInt() }
@@ -62,14 +71,14 @@ class Renderer(private val c: Context) {
 
     fun release() {
         Prefs.sp(c).unregisterOnSharedPreferenceChangeListener(listener)
-        io.shutdown(); cache.values.forEach { it.gif?.stop() }
+        io.shutdown(); cache.values.forEach { it.gif?.stop() }; videos.values.forEach { it.release() }; videos.clear()
     }
 
-    fun setActive(a: Boolean) { active = a; cache.values.forEach { g -> g.gif?.let { if (a) it.start() else it.stop() } } }
+    fun setActive(a: Boolean) { active = a; videos.values.forEach { it.pause(!a) }; cache.values.forEach { g -> g.gif?.let { if (a) it.start() else it.stop() } } }
 
     fun reload() = io.execute {
         val l = Prefs.media(c).let { if (Prefs.int(c, "shuf") == 1) it.shuffled(Random(7)) else it }
-        hd.post { items = l; lastIdx = -1; prevUri = null; curUri = null; curVideo = null }
+        hd.post { items = l; lastIdx = -1; prevUri = null; curUri = null }
     }
 
     private fun parseKf() {
@@ -88,7 +97,7 @@ class Renderer(private val c: Context) {
         return ((base + skip) % n + n) % n
     }
     private fun dur() = maxOf(100, Prefs.int(c, "tdur", 800))
-    private fun isVideo(u: Uri) = vid.getOrPut(u) { (c.contentResolver.getType(u) ?: "").startsWith("video/") }
+    private fun isVideo(u: Uri) = vid.getOrPut(u) { try { (c.contentResolver.getType(u) ?: "").startsWith("video/") } catch (e: Exception) { false } }
 
     /** Advance schedule/transition state. Call before draw(). */
     fun tick(now: Long) {
@@ -100,24 +109,42 @@ class Renderer(private val c: Context) {
             curUri = items[i]; lastIdx = i; switchAt = now
         }
         if (prevUri != null && (Prefs.int(c, "trans") == 0 || now - switchAt >= dur())) prevUri = null
-        curVideo = if (lay == 0) curUri?.takeIf { isVideo(it) } else null
+        manageVideos(lay, n)
     }
 
     fun animating(): Boolean {
         val tx = Prefs.str(c, "text")
-        return prevUri != null || kfs.size > 1 || cache.values.any { it.gif != null } ||
+        return prevUri != null || kfs.size > 1 || videos.isNotEmpty() || cache.values.any { it.gif != null } ||
             (tx.isNotBlank() && (Prefs.int(c, "tanim") > 0 || tx.contains("|")))
+    }
+
+    private fun cellsOf(lay: Int) = if (lay == Collages.FREE) Collages.cellsFor(Prefs.str(c, "ff")) else Collages.cells[(lay - 1).coerceIn(0, Collages.cells.size - 1)]
+
+    /** Keeps up to 2 live video decoders for what is on screen; other videos show a still thumbnail. */
+    private fun manageVideos(lay: Int, n: Int) {
+        val want = ArrayList<Uri>()
+        if (lay == 0) { prevUri?.let { if (isVideo(it)) want += it }; curUri?.let { if (isVideo(it)) want += it } }
+        else {
+            val off = lastIdx.coerceAtLeast(0) % n
+            for (i in cellsOf(lay).indices) { val u = items[(off + i) % n]; if (isVideo(u) && u !in want) want += u; if (want.size >= 2) break }
+        }
+        videos.keys.filter { it !in want }.forEach { videos.remove(it)?.release() }
+        want.take(2).forEach { if (it !in videos) videos[it] = VideoSrc(c, it).also { v -> v.start() } }
+        val sound = lay == 0 && Prefs.int(c, "vsound") == 1
+        videos.forEach { (u, v) -> v.setVolume(if (sound && u == curUri) 1f else 0f); v.pause(!active) }
     }
 
     // ---- media loading ----
     private fun frm(u: Uri): Frm? {
+        videos[u]?.frame?.let { return Frm(it, null) }
         cache[u]?.let { return it }
         if (u !in bad && loading.add(u)) io.execute {
-            val f = try { decode(u) } catch (e: Exception) { null }
+            val f = try { decode(u) } catch (e: Throwable) { null }
             hd.post {
                 loading.remove(u)
                 if (f == null) bad += u else {
-                    if (cache.size > 24) cache.keys.filter { it != curUri && it != prevUri }.forEach { cache.remove(it)?.gif?.stop() }
+                    val mx = if (Prefs.int(c, "collage") == 0) 4 else 20
+                    while (cache.size >= mx) { val k = cache.keys.first(); cache.remove(k)?.gif?.stop() }
                     cache[u] = f; if (active) f.gif?.start()
                 }
             }
@@ -130,20 +157,22 @@ class Renderer(private val c: Context) {
             val m = MediaMetadataRetriever()
             try { m.setDataSource(c, u); return Frm(m.getFrameAtTime(0) ?: throw Exception("no frame"), null) } finally { m.release() }
         }
+        val dm = c.resources.displayMetrics
+        val lim = maxOf(dm.widthPixels, dm.heightPixels) / (if (Prefs.int(c, "collage") == 0) 1 else 2)
         val d = ImageDecoder.decodeDrawable(ImageDecoder.createSource(c.contentResolver, u)) { dec, info, _ ->
-            val s = maxOf(info.size.width, info.size.height) / 2400
-            if (s > 1) dec.setTargetSampleSize(s)
+            val m = maxOf(info.size.width, info.size.height)
+            if (m > lim) { val k = lim.toFloat() / m; dec.setTargetSize(maxOf(1, (info.size.width * k).toInt()), maxOf(1, (info.size.height * k).toInt())) }
             dec.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
         }
-        return if (d is AnimatedImageDrawable) { d.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE; Frm(null, d) }
+        return if (d is AnimatedImageDrawable) { d.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE; d.callback = nocb; Frm(null, d) }
         else Frm((d as BitmapDrawable).bitmap, null)
     }
 
     // ---- drawing ----
     fun draw(cv: Canvas, W: Float, H: Float, now: Long) {
         val lay = Prefs.int(c, "collage")
-        cv.drawColor(if (lay == 0) Color.BLACK else PAL[Prefs.int(c, "cbg", 1).coerceIn(0, PAL.size - 1)])
         kv = kfNow(now); flt = filter()
+        cv.drawColor(if (lay == 0) Color.BLACK else PAL[Prefs.int(c, "cbg", 1).coerceIn(0, PAL.size - 1)])
         if (items.isEmpty()) {
             hp.textSize = 15 * c.resources.displayMetrics.density
             cv.drawText("Add images, GIFs or videos", W / 2, H / 2, hp)
@@ -179,6 +208,7 @@ class Renderer(private val c: Context) {
             val k = 1f + .25f * e; val o = (1f - k) * 127.5f
             m.postConcat(ColorMatrix(floatArrayOf(k, 0f, 0f, 0f, o, 0f, k, 0f, 0f, o, 0f, 0f, k, 0f, o, 0f, 0f, 0f, 1f, 0f)))
         }
+        cmArr = m.array.copyOf()
         return ColorMatrixColorFilter(m)
     }
 
@@ -230,7 +260,7 @@ class Renderer(private val c: Context) {
     }
 
     private fun collage(cv: Canvas, W: Float, H: Float, lay: Int) {
-        val cells = if (lay == Collages.FREE) Collages.cellsFor(Prefs.str(c, "ff")) else Collages.cells[(lay - 1).coerceIn(0, Collages.cells.size - 1)]
+        val cells = cellsOf(lay)
         val dn = c.resources.displayMetrics.density
         val gap = Prefs.int(c, "cgap", 8) * dn; val rad = Prefs.int(c, "crad") / 100f; val bw = Prefs.int(c, "cbw") * dn
         val n = items.size; val off = ((lastIdx.coerceAtLeast(0)) % n)
